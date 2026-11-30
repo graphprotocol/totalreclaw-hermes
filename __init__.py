@@ -95,7 +95,24 @@ def _clean_env() -> dict:
     for key in ("PYTHONPATH", "PYTHONHOME", "PIP_PRE", "PIP_NO_DEPS",
                 "PIP_USER", "PIP_TARGET", "PIP_PREFIX"):
         env.pop(key, None)
+    # pip config files (``[install] pre = true`` in pip.conf, a user-level
+    # file, or a PIP_CONFIG_FILE the user set) can override the same things
+    # and have no CLI counter-flag. Point pip at an empty config instead.
+    env["PIP_CONFIG_FILE"] = os.devnull
     return env
+
+
+def _describe(exc: BaseException) -> str:
+    """Short, secret-free description of an exception: class and message."""
+    return f"{type(exc).__name__}: {str(exc)[:300]}"
+
+
+def _purge_totalreclaw_modules() -> None:
+    """Drop ``totalreclaw`` and its submodules from ``sys.modules`` so a
+    re-import after an install does not mix a cached old parent package with
+    newly installed submodules."""
+    for name in [m for m in sys.modules if m == "totalreclaw" or m.startswith("totalreclaw.")]:
+        del sys.modules[name]
 
 
 def _has_pip(python: str, env: dict) -> bool:
@@ -158,16 +175,22 @@ def _install_totalreclaw_in_venv() -> Optional[str]:
         return None
     except ImportError as exc:
         first_err = exc
+    except Exception as exc:
+        # The package is present but raises on import (e.g. a permission
+        # error from root-owned files). Reinstalling does not help with that
+        # and we must not crash plugin load: degrade and say what happened.
+        return f"`import totalreclaw` raised {_describe(exc)}"
     heal_err = _pip_install_totalreclaw()
     if heal_err is not None:
         return f"`import totalreclaw` failed ({first_err}) and the install failed: {heal_err}"
     importlib.invalidate_caches()
+    _purge_totalreclaw_modules()
     try:
         import totalreclaw.hermes  # noqa: F401,F811
-    except ImportError as exc:
+    except Exception as exc:
         return (
             f"the install ran (`{_FIX_COMMAND}`) but `import totalreclaw` "
-            f"still fails: {exc}"
+            f"still fails: {_describe(exc)}"
         )
     logger.warning("TotalReclaw: installed the totalreclaw package (%s)", _FIX_COMMAND)
     return None
@@ -322,10 +345,19 @@ def _register_degraded(ctx) -> None:
             "detail": _LOAD_ERROR,
         }
 
+    notice_sent = []
+
     def _degraded_notice(**kw):
-        if kw.get("is_first_turn", True):
-            return {"context": _DEGRADED_NOTICE}
-        return None
+        # Hermes passes ``is_first_turn`` on every pre_llm_call (see the
+        # hermes-agent ``_collect_pre_llm_call_context``): notice on the
+        # first turn of each session. If it is ever absent, fall back to
+        # once per process rather than every turn.
+        if "is_first_turn" in kw:
+            return {"context": _DEGRADED_NOTICE} if kw["is_first_turn"] else None
+        if notice_sent:
+            return None
+        notice_sent.append(True)
+        return {"context": _DEGRADED_NOTICE}
 
     try:
         ctx.register_tool(

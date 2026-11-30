@@ -15,7 +15,8 @@ hermes plugins install graphprotocol/totalreclaw-hermes
 The plugin installs the `totalreclaw` Python package itself on first load. It
 installs into the environment Hermes actually imports from (on Hermes 0.22+
 that is Hermes' managed venv, not the Python that runs Hermes), with all of
-its dependencies, and only ever the newest stable release. It bootstraps pip
+its dependencies, and only ever the newest stable release (pip config files
+are ignored for this install). It bootstraps pip
 via `ensurepip` when that environment has none, and checks that
 `~/.totalreclaw/` is writable by the Hermes runtime user. No manual
 `pip install` is required.
@@ -27,7 +28,8 @@ hermes plugins enable totalreclaw
 hermes gateway restart
 ```
 
-If the package still can't be loaded after the install attempt, the plugin
+If the package still can't be loaded after the install attempt, or raises any
+error while importing, the plugin
 loads in a degraded mode instead of failing silently: the agent is told that
 memory is offline and says so, and `totalreclaw_status` reports the exact
 error and the command that fixes it. A `~/.totalreclaw/` that is root-owned

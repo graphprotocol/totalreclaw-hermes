@@ -202,3 +202,79 @@ jobs:
           PY
           # Dependencies landed in the managed venv too.
           /tmp/managed/bin/python -c "import totalreclaw, httpx, websockets; print('deps OK', httpx.__version__, websockets.__version__)"
+
+  degraded-mode:
+    # The plugin must still load, in degraded mode, when totalreclaw cannot be
+    # made importable: (a) the install fails (pip cannot reach an index), and
+    # (b) the package raises a non-ImportError on import (e.g. OSError from
+    # root-owned files). Neither may crash plugin load.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Write the degraded-mode checker
+        run: |
+          mkdir -p /tmp/fake-home
+          cat > /tmp/check_degraded.py <<'PY'
+          import importlib.util
+          import pathlib
+          import sys
+
+          expect = sys.argv[1]
+          spec = importlib.util.spec_from_file_location("totalreclaw_hermes_plugin", pathlib.Path("__init__.py").resolve())
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)  # runs _bootstrap(); must not raise
+
+          assert module._LOAD_ERROR, "_LOAD_ERROR not set"
+          assert expect in module._LOAD_ERROR, module._LOAD_ERROR
+          print("_LOAD_ERROR:", module._LOAD_ERROR.splitlines()[0][:200])
+
+          class Ctx:
+              def __init__(self):
+                  self.tools, self.hooks = {}, {}
+              def register_tool(self, name, toolset, schema, handler, **kw):
+                  self.tools[name] = handler
+              def register_hook(self, name, cb):
+                  self.hooks.setdefault(name, []).append(cb)
+
+          ctx = Ctx()
+          module.register(ctx)
+          assert list(ctx.tools) == ["totalreclaw_status"], ctx.tools
+          status = ctx.tools["totalreclaw_status"]({})
+          assert status["degraded"] is True and status["fix"], status
+          (notice,) = ctx.hooks["pre_llm_call"]
+
+          # Hermes passes is_first_turn on every pre_llm_call.
+          first = notice(session_id="s", is_first_turn=True)
+          assert first and "OFFLINE" in first["context"], first
+          assert notice(session_id="s", is_first_turn=False) is None
+          # Without the kwarg: once per process, not every turn.
+          assert notice(session_id="s") is not None
+          assert notice(session_id="s") is None
+          print("degraded mode OK")
+          PY
+
+      - name: Install fails (pip cannot reach an index)
+        env:
+          HOME: /tmp/fake-home
+          # pip honors these; the bootstrap does not strip them.
+          PIP_PROXY: http://127.0.0.1:9
+          PIP_RETRIES: "0"
+          PIP_TIMEOUT: "3"
+        run: python /tmp/check_degraded.py "the install failed"
+
+      - name: Package raises OSError on import
+        env:
+          HOME: /tmp/fake-home
+        run: |
+          mkdir -p /tmp/broken/totalreclaw
+          echo 'raise OSError(13, "Permission denied (simulated root-owned file)")' > /tmp/broken/totalreclaw/__init__.py
+          PYTHONPATH=/tmp/broken python /tmp/check_degraded.py "Permission denied"
